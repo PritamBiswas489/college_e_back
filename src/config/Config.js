@@ -10,7 +10,7 @@ function getNumberEnv(name, fallback) {
 }
 
 export const Config = Object.freeze({
-  port: getNumberEnv("PORT", 3000),
+  port: getNumberEnv("PORT", 4000),
   swagger: Object.freeze({
     enabled: getEnv("SWAGGER_ENABLED", "true") === "true",
     path: getEnv("SWAGGER_PATH", "/api-docs"),

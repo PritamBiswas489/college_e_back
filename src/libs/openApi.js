@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import swaggerJsdoc from "swagger-jsdoc";
+import { createApiDocumentation } from "./apiDocumentation.js";
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 
@@ -11,6 +12,7 @@ function apiGlob(...segments) {
 export function createOpenApiDocument() {
   return swaggerJsdoc({
     definition: {
+      ...createApiDocumentation(),
       openapi: "3.0.3",
       info: {
         title: "backCollegeEAttendance API",
