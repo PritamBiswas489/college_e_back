@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import { authenticate } from "../../middlewares/authenticate.js";
 import { organizationScope } from "../../middlewares/organizationScope.js";
@@ -8,6 +9,7 @@ import { profileUpload } from "../../middlewares/profileUpload.js";
 
 export function createUserRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new UserResourceController(new UserResourceService());
   router.use(authenticate, organizationScope);
   router.get("/users", authorizePermission("users.view"), controller.listUsers);

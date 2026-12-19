@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import { authenticate } from "../../middlewares/authenticate.js";
 import { organizationScope } from "../../middlewares/organizationScope.js";
@@ -8,6 +9,7 @@ import { OrganizationService } from "../../Services/OrganizationService.js";
 
 export function createOrganizationRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new OrganizationController(new OrganizationService());
   router.use(authenticate, organizationScope);
   router.post("/districts", authorizeRole("Organization"), authorizePermission("districts.create"), controller.createDistrict);

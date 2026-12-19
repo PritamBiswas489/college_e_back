@@ -9,6 +9,7 @@ import { createStudentRoutes } from "../src/modules/students/student.routes.js";
 import { createAttendanceRoutes } from "../src/modules/attendance/attendance.routes.js";
 import { createHolidayRoutes } from "../src/modules/holidays/holiday.routes.js";
 import { createReportRoutes } from "../src/modules/reports/report.routes.js";
+import { createRoleRoutes } from "../src/modules/roles/role.routes.js";
 
 test("OpenAPI documents every registered API method and path", () => {
   const document = createOpenApiDocument();
@@ -17,6 +18,7 @@ test("OpenAPI documents every registered API method and path", () => {
     [createUserRoutes, "/api/v1"], [createAcademicRoutes, "/api/v1"],
     [createStudentRoutes, "/api/v1"], [createAttendanceRoutes, "/api/v1"],
     [createHolidayRoutes, "/api/v1"], [createReportRoutes, "/api/v1"],
+    [createRoleRoutes, "/api/v1"],
   ];
   for (const [factory, prefix] of factories) {
     for (const layer of factory().stack) {

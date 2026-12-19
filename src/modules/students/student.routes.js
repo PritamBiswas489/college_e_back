@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import { authenticate } from "../../middlewares/authenticate.js";
 import { organizationScope } from "../../middlewares/organizationScope.js";
@@ -7,6 +8,7 @@ import { StudentService } from "../../Services/StudentService.js";
 
 export function createStudentRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new StudentController(new StudentService());
   router.use(authenticate, organizationScope);
   router.get("/students", authorizePermission("students.view"), controller.listStudents);

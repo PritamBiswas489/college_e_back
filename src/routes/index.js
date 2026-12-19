@@ -9,6 +9,7 @@ import { createStudentRoutes } from "../modules/students/student.routes.js";
 import { createAttendanceRoutes } from "../modules/attendance/attendance.routes.js";
 import { createHolidayRoutes } from "../modules/holidays/holiday.routes.js";
 import { createReportRoutes } from "../modules/reports/report.routes.js";
+import { createRoleRoutes } from "../modules/roles/role.routes.js";
 
 export function createRoutes(container) {
   const router = Router();
@@ -17,6 +18,7 @@ export function createRoutes(container) {
   router.use("/api/v1/auth", createAuthRoutes());
   router.use("/api/v1", createOrganizationRoutes());
   router.use("/api/v1", createUserRoutes());
+  router.use("/api/v1", createRoleRoutes());
   router.use("/api/v1", createAcademicRoutes());
   router.use("/api/v1", createStudentRoutes());
   router.use("/api/v1", createAttendanceRoutes());

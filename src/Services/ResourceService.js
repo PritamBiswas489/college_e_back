@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { sendTemporaryPasswordEmail } from "../services/emailService.js";
+import { normalizeId } from "../utils/ids.js";
 import { Op } from "sequelize";
 import {
   sequelize,
@@ -39,7 +40,10 @@ export class ResourceService {
       const search = String(req.query.search).trim();
       finalWhere = { [Op.and]: [where, { [Op.or]: searchFields.map((field) => ({ [field]: { [Op.iLike]: `%${search}%` } })) }] };
     }
-    const result = await model.findAndCountAll({ where: finalWhere, limit, offset, order: [["created_at", "DESC"]] });
+    const result = await model.findAndCountAll({
+      where: finalWhere, limit, offset, order: [["created_at", "DESC"]],
+      ...(model === User ? { attributes: { exclude: ["password_hash"] } } : {}),
+    });
     return {
       success: true,
       data: result.rows,
@@ -84,7 +88,7 @@ export class ResourceService {
   }
 
   async updateDistrict(req) {
-    const district = await OrgUnit.findOne({ where: { id: req.params.id, type: "DISTRICT" } });
+    const district = await OrgUnit.findOne({ where: { id: req.params.id, type: "DISTRICT", [Op.and]: [{ id: { [Op.in]: req.organizationIds } }] } });
     if (!district) throw this.error("District not found", 404);
     const oldValues = district.toJSON();
     await district.update({ name: req.body.name ?? district.name, code: req.body.code ?? district.code, address: req.body.address ?? district.address, active: req.body.active ?? district.active });
@@ -124,20 +128,62 @@ export class ResourceService {
   updateCircle(req) { return this.updateOrganization(req, "CIRCLE"); }
   updateInstitute(req) { return this.updateOrganization(req, "INSTITUTE"); }
 
-  listUsers(req) { return this.paginate(req, User, {}, ["full_name", "email", "mobile"]); }
+  async listUsers(req) {
+    if (req.user.roles?.includes("Super Super Admin")) {
+      return this.paginate(req, User, {}, ["full_name", "email", "mobile"]);
+    }
+    const assignments = await UserRole.findAll({
+      where: { org_unit_id: { [Op.in]: req.organizationIds } },
+      attributes: ["user_id"],
+      raw: true,
+    });
+    return this.paginate(req, User, { id: { [Op.in]: assignments.map((row) => row.user_id) } }, ["full_name", "email", "mobile"]);
+  }
+
+  async requireUserScope(req, userId, write = false) {
+    if (req.user?.roles?.includes("Super Super Admin")) return;
+    const assignments = await UserRole.findAll({ where: { user_id: userId }, raw: true });
+    const inScope = (assignment) => assignment.org_unit_id && req.organizationIds.includes(assignment.org_unit_id);
+    if (!assignments.some(inScope) || (write && !assignments.every(inScope))) {
+      throw this.error("User not found in scope", 404);
+    }
+  }
 
   async createUser(req) {
     const body = req.body || {};
-    const { full_name, email, mobile, role_id, org_unit_id } = body;
+    const { full_name, email, mobile } = body;
+    const role_id = normalizeId(body.role_id);
+    const org_unit_id = body.org_unit_id ? normalizeId(body.org_unit_id) : null;
     let profile = body.profile;
     if (typeof profile === "string") {
       try { profile = JSON.parse(profile); } catch { profile = undefined; }
     }
     if (!full_name || !email || !mobile || !role_id) throw this.error("Required user fields are missing");
+    if (body.org_unit_id && !org_unit_id) throw this.error("Invalid organization unit ID");
     if (org_unit_id && !req.organizationIds.includes(org_unit_id)) throw this.error("Organization unit outside scope", 403);
     const role = await Role.findByPk(role_id);
     if (!role) throw this.error("Role not found", 400);
     if (role.name === "Super Super Admin") throw this.error("The protected administrator role cannot be assigned", 403);
+    if (!org_unit_id && role.name !== "Organization") throw this.error("Organization unit is required for this role", 400);
+    if (!req.user.roles?.includes("Super Super Admin")) {
+      if (!org_unit_id) throw this.error("Organization unit is required", 400);
+      const [eligible] = await sequelize.query(
+        `WITH RECURSIVE ancestors AS (
+           SELECT id, parent_id FROM org_units WHERE id = :orgUnitId
+           UNION ALL
+           SELECT o.id, o.parent_id FROM org_units o JOIN ancestors a ON a.parent_id = o.id
+         )
+         SELECT 1 FROM user_roles ur
+         JOIN roles r ON r.id = ur.role_id
+         JOIN role_permissions rp ON rp.role_id = r.id
+         JOIN permissions p ON p.id = rp.permission_id
+         WHERE ur.user_id = :userId AND p.code = 'users.create' AND r.level < :targetLevel
+           AND (r.name = 'Organization' OR ur.org_unit_id IN (SELECT id FROM ancestors))
+         LIMIT 1`,
+        { replacements: { orgUnitId: org_unit_id, userId: req.user.id, targetLevel: role.level } }
+      );
+      if (!eligible.length) throw this.error("Cannot assign this role in the selected organization", 403);
+    }
     const temporaryPassword = body.password || crypto.randomBytes(9).toString("base64url").slice(0, 12);
     const profilePicture = req.file ? `/uploads/profiles/${req.file.filename}` : null;
     const user = await sequelize.transaction(async (transaction) => {
@@ -178,20 +224,22 @@ export class ResourceService {
   }
 
   async getUser(req) {
-    const user = await User.findByPk(req.params.id);
+    await this.requireUserScope(req, req.params.id);
+    const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
     const profile = await UserProfile.findOne({ where: { user_id: user.id }, raw: true });
     return { success: true, data: { ...user.toJSON(), profile } };
   }
 
   async updateUser(req) {
-    const user = await User.findByPk(req.params.id);
+    const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
     if (user.is_protected_admin &&
       ((req.body.active !== undefined && req.body.active !== true && req.body.active !== "true") ||
        (req.body.email !== undefined && req.body.email.toLowerCase() !== user.email))) {
       throw this.error("The protected administrator cannot be deactivated or reassigned", 403);
     }
+    await this.requireUserScope(req, user.id, true);
     const oldValues = user.toJSON();
     const body = req.body || {};
     await user.update({
@@ -241,18 +289,20 @@ export class ResourceService {
   }
 
   async updateUserStatus(req) {
-    const user = await User.findByPk(req.params.id);
+    const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
     if (user.is_protected_admin && req.body.active !== true) throw this.error("The protected administrator cannot be deactivated", 403);
+    await this.requireUserScope(req, user.id, true);
     await user.update({ active: Boolean(req.body.active), updated_at: new Date() });
     await this.audit(req, "USER_STATUS_CHANGED", "user", user.id, null, { active: user.active });
     return { success: true, data: user };
   }
 
   async deleteUser(req) {
-    const user = await User.findByPk(req.params.id);
+    const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
     if (user.is_protected_admin) throw this.error("The protected administrator cannot be deleted", 403);
+    await this.requireUserScope(req, user.id, true);
     await user.update({ active: false, updated_at: new Date() });
     await this.audit(req, "USER_DEACTIVATED", "user", user.id, null, { active: false });
     return { success: true, message: "User deactivated", data: null };
@@ -270,15 +320,52 @@ export class ResourceService {
     return configs[name];
   }
 
+  async crudScope(req, name) {
+    if (name === "academicSession") return {};
+    if (name === "section") {
+      const classes = await ClassModel.findAll({
+        where: { org_unit_id: { [Op.in]: req.organizationIds } },
+        attributes: ["id"], raw: true,
+      });
+      return { class_id: { [Op.in]: classes.map((item) => item.id) } };
+    }
+    return { org_unit_id: { [Op.in]: req.organizationIds } };
+  }
+
+  async validateCrudScope(req, name, values) {
+    if (name === "academicSession") return;
+    if (name === "section") {
+      const parent = await ClassModel.findOne({
+        where: { id: values.class_id, org_unit_id: { [Op.in]: req.organizationIds } },
+      });
+      if (!parent) throw this.error("Class not found in scope", 403);
+      return;
+    }
+    if (!values.org_unit_id || !req.organizationIds.includes(values.org_unit_id)) {
+      throw this.error("Organization unit outside scope", 403);
+    }
+    if (name === "teacherAssignment") {
+      const [classRecord, section, subject, teacher] = await Promise.all([
+        ClassModel.findOne({ where: { id: values.class_id, org_unit_id: values.org_unit_id, academic_session_id: values.academic_session_id } }),
+        Section.findOne({ where: { id: values.section_id, class_id: values.class_id } }),
+        Subject.findOne({ where: { id: values.subject_id, org_unit_id: values.org_unit_id } }),
+        UserRole.findOne({ where: { user_id: values.teacher_id, org_unit_id: values.org_unit_id } }),
+      ]);
+      if (!classRecord || !section || !subject || !teacher) {
+        throw this.error("Teacher, class, section, session and subject must belong to the selected institute", 400);
+      }
+    }
+  }
+
   async crudList(req, name) {
     const [model] = this.crudConfig(name);
-    return this.paginate(req, model, {});
+    return this.paginate(req, model, await this.crudScope(req, name));
   }
 
   async crudCreate(req, name) {
     const [model, fields, auditName] = this.crudConfig(name);
-    if (req.body.org_unit_id && !req.organizationIds.includes(req.body.org_unit_id)) throw this.error("Organization unit outside scope", 403);
     const values = Object.fromEntries(fields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]]));
+    await this.validateCrudScope(req, name, values);
     const item = await model.create(values);
     await this.audit(req, `${auditName}_CREATED`, name, item.id, null, item.toJSON());
     return { statusCode: 201, body: { success: true, data: item } };
@@ -286,10 +373,11 @@ export class ResourceService {
 
   async crudUpdate(req, name) {
     const [model, fields, auditName] = this.crudConfig(name);
-    const item = await model.findByPk(req.params.id);
+    const item = await model.findOne({ where: { id: req.params.id, ...await this.crudScope(req, name) } });
     if (!item) throw this.error(`${name} not found`, 404);
     const oldValues = item.toJSON();
     const values = Object.fromEntries(fields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]]));
+    await this.validateCrudScope(req, name, { ...oldValues, ...values });
     await item.update(values);
     await this.audit(req, `${auditName}_UPDATED`, name, item.id, oldValues, item.toJSON());
     return { success: true, data: item };
@@ -297,7 +385,7 @@ export class ResourceService {
 
   async crudDelete(req, name) {
     const [model, fields, auditName] = this.crudConfig(name);
-    const item = await model.findByPk(req.params.id);
+    const item = await model.findOne({ where: { id: req.params.id, ...await this.crudScope(req, name) } });
     if (!item) throw this.error(`${name} not found`, 404);
     await item.destroy();
     await this.audit(req, `${auditName}_DELETED`, name, item.id, item.toJSON(), null);
@@ -330,6 +418,9 @@ export class ResourceService {
   deleteHoliday(req) { return this.crudDelete(req, "holiday"); }
 
   async listStudents(req) {
+    if (req.user.roles?.includes("Super Super Admin")) {
+      return this.paginate(req, Student, {}, ["full_name", "admission_number"]);
+    }
     const enrollments = await StudentEnrollment.findAll({ where: { org_unit_id: { [Op.in]: req.organizationIds } }, attributes: ["student_id"] });
     const ids = [...new Set(enrollments.map((row) => row.student_id))];
     return this.paginate(req, Student, { id: { [Op.in]: ids } }, ["full_name", "admission_number"]);
@@ -338,21 +429,29 @@ export class ResourceService {
   async createStudent(req) {
     const fields = ["admission_number","full_name","date_of_birth","gender","guardian_name","guardian_mobile","address","active"];
     const values = Object.fromEntries(fields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]]));
-    const student = await Student.create({ active: true, ...values });
-    await this.audit(req, "STUDENT_CREATED", "student", student.id, null, student.toJSON());
+    const student = await sequelize.transaction(async (transaction) => {
+      const created = await Student.create({ active: true, ...values }, { transaction });
+      await AuditLog.create({
+        user_id: req.user.id, org_unit_id: req.organizationIds?.[0] || null,
+        action: "STUDENT_CREATED", entity_type: "student", entity_id: created.id,
+        new_values: created.toJSON(), ip_address: req.ip,
+      }, { transaction });
+      return created;
+    });
     return { statusCode: 201, body: { success: true, data: student } };
   }
 
   async getStudent(req) {
     const enrollment = await StudentEnrollment.findOne({ where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } } });
-    if (!enrollment) throw this.error("Student not found in scope", 404);
+    if (!enrollment && !req.user.roles?.includes("Super Super Admin")) throw this.error("Student not found in scope", 404);
     return { success: true, data: await Student.findByPk(req.params.id) };
   }
 
   async updateStudent(req) {
     const enrollment = await StudentEnrollment.findOne({ where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } } });
-    if (!enrollment) throw this.error("Student not found in scope", 404);
+    if (!enrollment && !req.user.roles?.includes("Super Super Admin")) throw this.error("Student not found in scope", 404);
     const student = await Student.findByPk(req.params.id);
+    if (!student) throw this.error("Student not found", 404);
     const oldValues = student.toJSON();
     const fields = ["admission_number","full_name","date_of_birth","gender","guardian_name","guardian_mobile","address","active"];
     await student.update(Object.fromEntries(fields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]])));
@@ -361,6 +460,8 @@ export class ResourceService {
   }
 
   async updateStudentStatus(req) {
+    const enrollment = await StudentEnrollment.findOne({ where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } } });
+    if (!enrollment && !req.user.roles?.includes("Super Super Admin")) throw this.error("Student not found in scope", 404);
     const student = await Student.findByPk(req.params.id);
     if (!student) throw this.error("Student not found", 404);
     await student.update({ active: Boolean(req.body.active), updated_at: new Date() });
@@ -371,6 +472,19 @@ export class ResourceService {
   async enrollStudent(req) {
     const { academic_session_id, org_unit_id, class_id, section_id, roll_number, status } = req.body;
     if (!req.organizationIds.includes(org_unit_id)) throw this.error("Organization unit outside scope", 403);
+    if (!req.user.roles?.includes("Super Super Admin")) {
+      const [scoped, anyEnrollment, createdByUser] = await Promise.all([
+        StudentEnrollment.findOne({ where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } } }),
+        StudentEnrollment.findOne({ where: { student_id: req.params.id } }),
+        AuditLog.findOne({ where: { entity_type: "student", entity_id: req.params.id, action: "STUDENT_CREATED", user_id: req.user.id } }),
+      ]);
+      if (!scoped && (anyEnrollment || !createdByUser)) throw this.error("Student not found in scope", 404);
+    }
+    const [classRecord, section] = await Promise.all([
+      ClassModel.findOne({ where: { id: class_id, org_unit_id, academic_session_id } }),
+      Section.findOne({ where: { id: section_id, class_id } }),
+    ]);
+    if (!classRecord || !section) throw this.error("Class, section, session and institute are inconsistent", 400);
     const enrollment = await StudentEnrollment.create({
       student_id: req.params.id,
       academic_session_id,

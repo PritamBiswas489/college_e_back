@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import { authenticate } from "../../middlewares/authenticate.js";
 import { authorizePermission } from "../../middlewares/authorizePermission.js";
@@ -8,6 +9,7 @@ import { ResourceService } from "../../Services/ResourceService.js";
 
 export function createResourceRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new ResourceController(new ResourceService());
 
   router.use(authenticate);

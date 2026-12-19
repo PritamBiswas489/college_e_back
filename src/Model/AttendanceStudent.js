@@ -5,7 +5,7 @@ export function defineAttendanceStudent(sequelize) {
     "AttendanceStudent",
     {
       id: {
-        type: DataTypes.INTEGER,
+        type: DataTypes.BIGINT,
         allowNull: false,
         autoIncrement: true,
         primaryKey: true,

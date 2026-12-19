@@ -40,6 +40,14 @@ export class AuthService {
     return names;
   }
 
+  async nextSessionId(transaction) {
+    const [rows] = await sequelize.query(
+      "SELECT nextval(pg_get_serial_sequence('refresh_tokens', 'id'))::text AS id",
+      { transaction }
+    );
+    return rows[0].id;
+  }
+
   async login(body, request) {
     const email = body.email?.toLowerCase().trim();
     if (!email || !body.password) throw this.error("Email and password are required", 400);
@@ -50,7 +58,7 @@ export class AuthService {
     }
 
     const pair = await sequelize.transaction(async (transaction) => {
-      const sessionId = crypto.randomUUID();
+      const sessionId = await this.nextSessionId(transaction);
       const familyId = crypto.randomUUID();
       const refreshToken = signRefreshToken(user.id, sessionId, familyId);
       await RefreshToken.create({
@@ -96,7 +104,7 @@ export class AuthService {
     if (!user || !user.active) throw this.error("User is inactive", 401);
 
     return sequelize.transaction(async (transaction) => {
-      const sessionId = crypto.randomUUID();
+      const sessionId = await this.nextSessionId(transaction);
       const newRefreshToken = signRefreshToken(user.id, sessionId, oldSession.token_family_id);
       const newSession = await RefreshToken.create({
         id: sessionId,
@@ -131,12 +139,30 @@ export class AuthService {
   }
 
   async getMe(userId) {
-    const user = await User.findByPk(userId);
-    const profile = await UserProfile.findOne({ where: { user_id: userId }, raw: true });
+    const [user, profile, roles, assignments, [permissions]] = await Promise.all([
+      User.findByPk(userId, { attributes: { exclude: ["password_hash"] } }),
+      UserProfile.findOne({ where: { user_id: userId }, raw: true }),
+      this.getRoles(userId),
+      UserRole.findAll({ where: { user_id: userId }, attributes: ["role_id", "org_unit_id"], raw: true }),
+      sequelize.query(
+        `SELECT DISTINCT r.name AS role_name, p.code
+         FROM user_roles ur
+         JOIN roles r ON r.id = ur.role_id
+         JOIN role_permissions rp ON rp.role_id = ur.role_id
+         JOIN permissions p ON p.id = rp.permission_id
+         WHERE ur.user_id = :userId
+         ORDER BY p.code`,
+        { replacements: { userId } }
+      ),
+    ]);
     return {
       user: user?.toJSON(),
       mustChangePassword: user?.must_change_password,
       profile,
+      roles,
+      roleAssignments: assignments,
+      permissions: [...new Set(permissions.map((permission) => permission.code))],
+      rolePermissions: permissions.map((permission) => ({ role: permission.role_name, permission: permission.code })),
     };
   }
 

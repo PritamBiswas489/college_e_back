@@ -19,6 +19,7 @@ import { defineStudentEnrollment } from "../Model/StudentEnrollment.js";
 import { defineAttendance } from "../Model/Attendance.js";
 import { defineHoliday } from "../Model/Holiday.js";
 import { defineAuditLog } from "../Model/AuditLog.js";
+import { defineStaffAttendance } from "../Model/StaffAttendance.js";
 
 export const sequelize = new Sequelize(
   databaseConfig.database,
@@ -51,3 +52,4 @@ export const StudentEnrollment = defineStudentEnrollment(sequelize);
 export const Attendance = defineAttendance(sequelize);
 export const Holiday = defineHoliday(sequelize);
 export const AuditLog = defineAuditLog(sequelize);
+export const StaffAttendance = defineStaffAttendance(sequelize);

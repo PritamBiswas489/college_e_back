@@ -10,6 +10,7 @@ import cors from "cors";
 import { Environment } from "./config/environment.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeBodyIds } from "./utils/ids.js";
 
 export function createApp() {
   const app = express();
@@ -27,6 +28,7 @@ export function createApp() {
   }));
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
+  app.use(normalizeBodyIds);
   const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
   app.use("/uploads", express.static(path.resolve(currentDirectory, "..", "uploads")));
 

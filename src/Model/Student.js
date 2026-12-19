@@ -1,7 +1,7 @@
 import { DataTypes } from "sequelize";
 export function defineStudent(sequelize) {
   return sequelize.define("students", {
-    id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+    id: { type: DataTypes.BIGINT, primaryKey: true, autoIncrement: true },
     admission_number: { type: DataTypes.STRING, allowNull: false, unique: true },
     full_name: { type: DataTypes.STRING, allowNull: false },
     date_of_birth: { type: DataTypes.DATEONLY },

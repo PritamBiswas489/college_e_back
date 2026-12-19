@@ -2,7 +2,7 @@ import { DataTypes } from "sequelize";
 
 export function defineUser(sequelize) {
   return sequelize.define("users", {
-    id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+    id: { type: DataTypes.BIGINT, primaryKey: true, autoIncrement: true },
     full_name: { type: DataTypes.STRING, allowNull: false },
     email: { type: DataTypes.STRING, allowNull: false, unique: true },
     mobile: { type: DataTypes.STRING, allowNull: false, unique: true },

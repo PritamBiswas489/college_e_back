@@ -1,4 +1,4 @@
-const uuid = { type: "string", format: "uuid" };
+const idSchema = { type: "string", pattern: "^[1-9][0-9]{0,18}$", description: "Positive PostgreSQL BIGINT ID encoded as a decimal string (maximum 9223372036854775807)." };
 const text = { type: "string" };
 const date = { type: "string", format: "date" };
 const active = { type: "boolean" };
@@ -11,18 +11,27 @@ const schemas = {
     accessToken: text, refreshToken: text, expiresIn: { type: "integer" },
     roles: { type: "array", items: text }, mustChangePassword: active,
   }),
+  CurrentUser: object({
+    user: object({ id: idSchema, full_name: text, email: text, mobile: text, active, is_protected_admin: active }),
+    profile: { allOf: [schemaRef("Profile")], nullable: true },
+    mustChangePassword: active,
+    roles: { type: "array", items: text },
+    roleAssignments: { type: "array", items: object({ role_id: idSchema, org_unit_id: { ...idSchema, nullable: true } }) },
+    permissions: { type: "array", items: text },
+    rolePermissions: { type: "array", items: object({ role: text, permission: text }) },
+  }),
   ChangePassword: object({ currentPassword: { type: "string", format: "password" }, newPassword: { type: "string", format: "password", minLength: 8 } }, ["currentPassword", "newPassword"]),
   ResetPassword: object({ token: text, newPassword: { type: "string", format: "password", minLength: 8 } }, ["token", "newPassword"]),
-  Organization: object({ name: text, code: text, parent_id: uuid, address: text, active }),
+  Organization: object({ name: text, code: text, parent_id: idSchema, address: text, active }),
   Profile: object({ employee_code: text, designation: text, gender: text, date_of_birth: date, address: text }),
   User: object({
     full_name: text, email: { type: "string", format: "email" }, mobile: text,
-    password: { type: "string", format: "password" }, role_id: uuid, org_unit_id: uuid,
+    password: { type: "string", format: "password" }, role_id: idSchema, org_unit_id: idSchema,
     active, profile: schemaRef("Profile"),
   }),
   UserMultipart: object({
     full_name: text, email: { type: "string", format: "email" }, mobile: text,
-    password: { type: "string", format: "password" }, role_id: uuid, org_unit_id: uuid,
+    password: { type: "string", format: "password" }, role_id: idSchema, org_unit_id: idSchema,
     active: { type: "string", enum: ["true", "false"] },
     profile: { type: "string", description: "JSON-encoded profile object." },
     profilePicture: { type: "string", format: "binary", description: "JPEG, PNG or WebP, up to 5 MB." },
@@ -30,18 +39,40 @@ const schemas = {
   }),
   Status: object({ active }, ["active"]),
   AcademicSession: object({ name: text, start_date: date, end_date: date, active }),
-  Class: object({ academic_session_id: uuid, org_unit_id: uuid, name: text, level: { type: "integer", minimum: 1, maximum: 12 }, active }),
-  Section: object({ class_id: uuid, name: text, room: text, active }),
-  Subject: object({ org_unit_id: uuid, name: text, code: text, active }),
-  TeacherAssignment: object({ teacher_id: uuid, academic_session_id: uuid, org_unit_id: uuid, class_id: uuid, section_id: uuid, subject_id: uuid }),
+  Class: object({ academic_session_id: idSchema, org_unit_id: idSchema, name: text, level: { type: "integer", minimum: 1, maximum: 12 }, active }),
+  Section: object({ class_id: idSchema, name: text, room: text, active }),
+  Subject: object({ org_unit_id: idSchema, name: text, code: text, active }),
+  TeacherAssignment: object({ teacher_id: idSchema, academic_session_id: idSchema, org_unit_id: idSchema, class_id: idSchema, section_id: idSchema, subject_id: idSchema }),
   Student: object({ admission_number: text, full_name: text, date_of_birth: date, gender: text, guardian_name: text, guardian_mobile: text, address: text, active }),
-  Enrollment: object({ academic_session_id: uuid, org_unit_id: uuid, class_id: uuid, section_id: uuid, roll_number: text, status: text }),
+  Enrollment: object({ academic_session_id: idSchema, org_unit_id: idSchema, class_id: idSchema, section_id: idSchema, roll_number: text, status: text }),
   Attendance: object({
-    student_id: uuid, org_unit_id: uuid, academic_session_id: uuid, class_id: uuid, section_id: uuid,
+    student_id: idSchema, org_unit_id: idSchema, academic_session_id: idSchema, class_id: idSchema, section_id: idSchema,
     attendance_date: date, status: { type: "string", enum: ["Present", "Absent", "Late", "Leave"] }, remarks: text,
   }),
   AttendanceUpdate: object({ status: { type: "string", enum: ["Present", "Absent", "Late", "Leave"] }, remarks: text }),
-  Holiday: object({ org_unit_id: uuid, name: text, holiday_date: date, recurring: active }),
+  BulkAttendance: object({
+    org_unit_id: idSchema, academic_session_id: idSchema, class_id: idSchema, section_id: idSchema,
+    attendance_date: date,
+    records: {
+      type: "array", minItems: 1, maxItems: 500,
+      items: object({
+        student_id: idSchema,
+        status: { type: "string", enum: ["Present", "Absent", "Late", "Leave"] },
+        remarks: { type: "string", nullable: true },
+      }, ["student_id", "status"]),
+    },
+  }, ["org_unit_id", "academic_session_id", "class_id", "section_id", "attendance_date", "records"]),
+  StaffAttendanceCreate: object({
+    org_unit_id: idSchema,
+    latitude: { type: "number", minimum: -90, maximum: 90 },
+    longitude: { type: "number", minimum: -180, maximum: 180 },
+  }, ["org_unit_id", "latitude", "longitude"]),
+  StaffAttendance: object({
+    id: idSchema, user_id: idSchema, org_unit_id: idSchema, attendance_date: date,
+    latitude: { type: "number" }, longitude: { type: "number" },
+    created_at: { type: "string", format: "date-time" },
+  }),
+  Holiday: object({ org_unit_id: idSchema, name: text, holiday_date: date, recurring: active }),
 };
 
 const pagination = [
@@ -67,7 +98,7 @@ export function createApiDocumentation() {
   function add(method, path, tag, summary, options = {}) {
     const parameters = [...path.matchAll(/\{([^}]+)\}/g)].map((match) => ({
       name: match[1], in: "path", required: true,
-      schema: match[1] === "date" ? date : uuid,
+      schema: match[1] === "date" ? date : idSchema,
     }));
     parameters.push(...(options.parameters || []));
     const operation = {
@@ -103,7 +134,13 @@ export function createApiDocumentation() {
   });
   add("post", "/auth/logout", "Authentication", "Revoke the current session");
   add("post", "/auth/logout-all", "Authentication", "Revoke all sessions");
-  add("get", "/auth/me", "Authentication", "Get current user and profile");
+  add("get", "/auth/me", "Authentication", "Get current user, roles and permissions", {
+    description: "Super Super Admin bypasses permission checks even when a code is not listed.",
+    responses: {
+      "200": { description: "Current user", content: { "application/json": { schema: object({ success: active, data: schemaRef("CurrentUser") }) } } },
+      "401": { description: "Invalid or missing authentication" },
+    },
+  });
   add("post", "/auth/change-password", "Authentication", "Change password", { body: jsonBody("ChangePassword") });
   add("post", "/auth/forgot-password", "Authentication", "Request password reset", {
     security: [], body: jsonBody(object({ email: { type: "string", format: "email" } })),
@@ -125,6 +162,19 @@ export function createApiDocumentation() {
   add("put", "/users/{id}", "Users", "Update user and profile", { body: userBody });
   add("patch", "/users/{id}/status", "Users", "Change user status", { body: jsonBody("Status") });
   add("delete", "/users/{id}", "Users", "Deactivate user");
+  add("get", "/roles/assignable", "Roles", "List roles available when creating a user");
+  add("get", "/roles", "Roles", "List roles");
+  add("get", "/permissions", "Roles", "List permissions");
+  add("get", "/roles/{id}/permissions", "Roles", "List role permissions");
+  add("put", "/roles/{id}/permissions", "Roles", "Replace role permissions", {
+    description: "Only the protected Super Super Admin can change role permissions.",
+    body: jsonBody(object({ permission_ids: { type: "array", items: idSchema } }, ["permission_ids"])),
+  });
+  add("get", "/users/{id}/roles", "Roles", "List user role assignments");
+  add("put", "/users/{id}/roles", "Roles", "Replace user role assignments", {
+    description: "Only the protected Super Super Admin can reassign users. The protected account and role cannot be reassigned.",
+    body: jsonBody(object({ assignments: { type: "array", minItems: 1, items: object({ role_id: idSchema, org_unit_id: { ...idSchema, nullable: true } }, ["role_id", "org_unit_id"]) } }, ["assignments"])),
+  });
 
   for (const [resource, tag, schema] of [
     ["academic-sessions", "Academic sessions", "AcademicSession"], ["classes", "Classes", "Class"],
@@ -146,6 +196,17 @@ export function createApiDocumentation() {
   add("get", "/students/{id}/enrollments", "Students", "List student enrollments");
 
   add("post", "/attendance", "Attendance", "Record attendance", { body: jsonBody("Attendance"), created: true });
+  add("post", "/attendance/bulk", "Attendance", "Record attendance for multiple students", {
+    body: jsonBody("BulkAttendance"),
+    description: "Creates all records for one class, section and date atomically. Duplicate or invalid entries reject the whole batch.",
+    responses: {
+      "201": { description: "All attendance records created" },
+      "400": { description: "Invalid batch or unmatched enrollment" },
+      "401": { description: "Authentication required" },
+      "403": { description: "Insufficient permission or organization scope" },
+      "409": { description: "Attendance already exists" },
+    },
+  });
   add("get", "/attendance", "Attendance", "List attendance", { parameters: [...pagination, query("attendance_date", date), query("status")] });
   add("get", "/attendance/summary", "Attendance", "Summarize attendance");
   add("get", "/attendance/student/{id}", "Attendance", "Get student attendance");
@@ -153,11 +214,25 @@ export function createApiDocumentation() {
   add("get", "/attendance/date/{date}", "Attendance", "Get attendance by date");
   add("get", "/attendance/{id}", "Attendance", "Get attendance record");
   add("put", "/attendance/{id}", "Attendance", "Update attendance", { body: jsonBody("AttendanceUpdate") });
+  add("get", "/staff-attendance/institutes", "Staff attendance", "List my assigned institutes", {
+    description: "Lists active institutes where the current user has a Teacher or Teaching Staff role.",
+  });
+  add("post", "/staff-attendance", "Staff attendance", "Record my daily attendance", {
+    body: jsonBody("StaffAttendanceCreate"),
+    description: "One check-in per user per day, using the server date in Asia/Kolkata. Coordinates are supplied by the device and are not independently verified.",
+    responses: {
+      "201": { description: "Check-in created", content: { "application/json": { schema: object({ success: active, data: schemaRef("StaffAttendance") }) } } },
+      "400": { description: "Invalid institute or coordinates" },
+      "401": { description: "Authentication required" },
+      "403": { description: "No eligible assignment at this institute" },
+      "409": { description: "Already checked in today" },
+    },
+  });
 
   for (const [endpoint, summary, parameters] of [
     ["dashboard", "Dashboard report"], ["attendance", "Attendance report"],
-    ["student-attendance", "Student attendance report", [query("student_id", uuid)]],
-    ["teacher-attendance", "Teacher attendance report", [query("teacher_id", uuid)]],
+    ["student-attendance", "Student attendance report", [query("student_id", idSchema)]],
+    ["teacher-attendance", "Teacher attendance report", [query("teacher_id", idSchema)]],
     ["institute-summary", "Institute summary"], ["district-summary", "District summary"],
     ["circle-summary", "Circle summary"], ["export", "Export attendance CSV"],
   ]) {

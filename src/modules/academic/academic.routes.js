@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import { authenticate } from "../../middlewares/authenticate.js";
 import { organizationScope } from "../../middlewares/organizationScope.js";
@@ -7,6 +8,7 @@ import { AcademicService } from "../../Services/AcademicService.js";
 
 export function createAcademicRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new AcademicController(new AcademicService());
   router.use(authenticate, organizationScope);
   router.get("/academic-sessions", authorizePermission("academic.view"), controller.listAcademicSessions);

@@ -1,3 +1,4 @@
+import { validateIdParam } from "../../utils/ids.js";
 import { Router } from "express";
 import cookieParser from "cookie-parser";
 import { AuthController } from "../../Controller/AuthController.js";
@@ -6,6 +7,7 @@ import { authenticate } from "../../middlewares/authenticate.js";
 
 export function createAuthRoutes() {
   const router = Router();
+  router.param("id", validateIdParam);
   const controller = new AuthController(new AuthService());
 
   router.use(cookieParser());
