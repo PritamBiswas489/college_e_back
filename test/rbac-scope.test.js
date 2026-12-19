@@ -5,7 +5,7 @@ import { authorizePermission } from "../src/middlewares/authorizePermission.js";
 import { authorizeRole } from "../src/middlewares/authorizeRole.js";
 import { ResourceService } from "../src/Services/ResourceService.js";
 import { RoleService } from "../src/Services/RoleService.js";
-import { sequelize, AuditLog, ClassModel, OrgUnit, Permission, Role, RolePermission, Student, StudentEnrollment, User, UserRole } from "../src/libs/sequelize.js";
+import { sequelize, AuditLog, ClassModel, OrgUnit, Permission, Role, RolePermission, Student, StudentEnrollment, User, UserProfile, UserRole } from "../src/libs/sequelize.js";
 
 test("permission scope comes only from assignments granting that permission and required role", async (t) => {
   const queries = [];
@@ -36,11 +36,56 @@ test("permission absent on allowed roles is denied", async (t) => {
 test("user list is scoped and excludes password hashes", async (t) => {
   t.mock.method(UserRole, "findAll", async () => [{ user_id: "inside" }]);
   t.mock.method(User, "findAndCountAll", async (options) => {
-    assert.deepEqual(options.where.id[Op.in], ["inside"]);
+    assert.deepEqual(options.where[Op.and][0].id[Op.in], ["inside"]);
     assert.deepEqual(options.attributes.exclude, ["password_hash"]);
     return { rows: [], count: 0 };
   });
   await new ResourceService().listUsers({ user: { roles: ["Institute Admin"] }, organizationIds: ["org-a"], query: {} });
+});
+
+test("user list attaches assigned role and org unit names", async (t) => {
+  t.mock.method(UserRole, "findAll", async (options) => {
+    if (options.attributes) return [{ user_id: "u1" }];
+    return [{ user_id: "u1", role_id: "3", org_unit_id: "9" }, { user_id: "u1", role_id: "5", org_unit_id: "9" }];
+  });
+  t.mock.method(Role, "findAll", async () => [{ id: "3", name: "Teacher" }, { id: "5", name: "Class Teacher" }]);
+  t.mock.method(OrgUnit, "findAll", async () => [{ id: "9", name: "Kolkata Central" }]);
+  t.mock.method(User, "findAndCountAll", async () => ({ rows: [{ id: "u1", toJSON: () => ({ id: "u1", full_name: "Asha" }) }], count: 1 }));
+  t.mock.method(UserProfile, "findAll", async () => [{ user_id: "u1", profile_picture: "/uploads/profiles/asha.png" }]);
+  const result = await new ResourceService().listUsers({ user: { roles: ["Institute Admin"] }, organizationIds: ["org-a"], query: {} });
+  assert.equal(result.data[0].role_name, "Teacher, Class Teacher");
+  assert.equal(result.data[0].org_unit_name, "Kolkata Central");
+  assert.equal(result.data[0].profile_picture, "/uploads/profiles/asha.png");
+});
+
+test("user search matches role names and organization names or types", async (t) => {
+  t.mock.method(Role, "findAll", async () => [{ id: "3" }]);
+  t.mock.method(OrgUnit, "findAll", async () => [{ id: "9" }]);
+  t.mock.method(UserRole, "findAll", async (options) => {
+    if (options.attributes?.[0] === "user_id" && options.where[Op.or]) {
+      assert.deepEqual(options.where[Op.or][0].role_id[Op.in], ["3"]);
+      assert.deepEqual(options.where[Op.or][1].org_unit_id[Op.in], ["9"]);
+      return [{ user_id: "matched" }];
+    }
+    return [];
+  });
+  t.mock.method(User, "findAndCountAll", async (options) => {
+    assert.deepEqual(options.where[Op.and][0][Op.or][3].id[Op.in], ["matched"]);
+    return { rows: [], count: 0 };
+  });
+  await new ResourceService().listUsers({ user: { roles: ["Super Super Admin"] }, query: { search: "Institute" } });
+});
+
+test("user list filters by selected role and organization assignment", async (t) => {
+  t.mock.method(UserRole, "findAll", async (options) => {
+    if (options.where?.role_id === "4" && options.where?.org_unit_id === "7") return [{ user_id: "matched" }];
+    return [];
+  });
+  t.mock.method(User, "findAndCountAll", async (options) => {
+    assert.deepEqual(options.where[Op.and][0].id[Op.in], ["matched"]);
+    return { rows: [], count: 0 };
+  });
+  await new ResourceService().listUsers({ user: { roles: ["Super Super Admin"] }, query: { role_id: "4", org_unit_id: "7" } });
 });
 
 test("academic updates and student status reject records outside scope", async (t) => {

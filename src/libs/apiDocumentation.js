@@ -187,7 +187,14 @@ export function createApiDocumentation() {
     add("delete", `/${resource}/{id}`, tag, `Delete ${tag.toLowerCase()} record`);
   }
 
-  add("get", "/students", "Students", "List students", { parameters: [...pagination, search] });
+  add("get", "/students", "Students", "List students", {
+    parameters: [
+      { name: "district_id", in: "query", required: true, schema: text },
+      { name: "circle_id", in: "query", required: true, schema: text },
+      { name: "institute_id", in: "query", required: true, schema: text },
+      search,
+    ],
+  });
   add("post", "/students", "Students", "Create student", { body: jsonBody("Student"), created: true });
   add("get", "/students/{id}", "Students", "Get student");
   add("put", "/students/{id}", "Students", "Update student", { body: jsonBody("Student") });

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { sendTemporaryPasswordEmail } from "../services/emailService.js";
 import { normalizeId } from "../utils/ids.js";
-import { Op } from "sequelize";
+import { Op, col, fn } from "sequelize";
 import {
   sequelize,
   OrgUnit,
@@ -78,8 +78,30 @@ export class ResourceService {
     return { statusCode: 201, body: { success: true, data: district } };
   }
 
+  // Adds parent_name next to each row's parent_id so clients can show the parent organization's name.
+  async withParentName(result) {
+    const parentIds = [...new Set(result.data.map((unit) => unit.parent_id).filter(Boolean))];
+    const parents = parentIds.length ? await OrgUnit.findAll({ where: { id: { [Op.in]: parentIds } }, attributes: ["id", "name"], raw: true }) : [];
+    const names = new Map(parents.map((parent) => [String(parent.id), parent.name]));
+    return { ...result, data: result.data.map((unit) => ({ ...unit.toJSON(), parent_name: names.get(String(unit.parent_id)) ?? null })) };
+  }
+
+  // Adds `countKey` to each row: the number of in-scope child units of `childType` under it.
+  async withChildCount(req, result, childType, countKey) {
+    const parentIds = result.data.map((unit) => unit.id);
+    const childCounts = parentIds.length ? await OrgUnit.findAll({
+      attributes: ["parent_id", [fn("COUNT", col("id")), "total"]],
+      where: { parent_id: { [Op.in]: parentIds }, type: childType, id: { [Op.in]: req.organizationIds } },
+      group: ["parent_id"],
+      raw: true,
+    }) : [];
+    const counts = new Map(childCounts.map((row) => [String(row.parent_id), Number(row.total)]));
+    return { ...result, data: result.data.map((unit) => ({ ...unit, [countKey]: counts.get(String(unit.id)) ?? 0 })) };
+  }
+
   async listDistricts(req) {
-    return this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds }, type: "DISTRICT" }, ["name", "code"]);
+    const result = await this.withParentName(await this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds }, type: "DISTRICT" }, ["name", "code"]));
+    return this.withChildCount(req, result, "CIRCLE", "circle_count");
   }
 
   async getDistrict(req) {
@@ -115,8 +137,34 @@ export class ResourceService {
 
   createCircle(req) { return this.hierarchyCreate(req, "CIRCLE", "DISTRICT"); }
   createInstitute(req) { return this.hierarchyCreate(req, "INSTITUTE", "CIRCLE"); }
-  listCircles(req) { return this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds }, type: "CIRCLE" }, ["name", "code"]); }
-  listInstitutes(req) { return this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" }, ["name", "code"]); }
+  async listCircles(req) {
+    const result = await this.withParentName(await this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds }, type: "CIRCLE" }, ["name", "code"]));
+    return this.withChildCount(req, result, "INSTITUTE", "institute_count");
+  }
+  // Adds student_count: distinct students with an Active enrollment in each institute.
+  async withStudentCount(result) {
+    const instituteIds = result.data.map((unit) => unit.id);
+    const counts = instituteIds.length ? await StudentEnrollment.findAll({
+      attributes: ["org_unit_id", [fn("COUNT", fn("DISTINCT", col("student_id"))), "total"]],
+      where: { org_unit_id: { [Op.in]: instituteIds }, status: "Active" },
+      group: ["org_unit_id"],
+      raw: true,
+    }) : [];
+    const totals = new Map(counts.map((row) => [String(row.org_unit_id), Number(row.total)]));
+    return { ...result, data: result.data.map((unit) => ({ ...unit, student_count: totals.get(String(unit.id)) ?? 0 })) };
+  }
+
+  // Lists institutes under a circle; when district_id is also given, the circle must belong to that district.
+  async listInstitutes(req) {
+    const { circle_id: circleId, district_id: districtId } = req.query;
+    const where = { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" };
+    if (circleId) {
+      const circle = await OrgUnit.findOne({ where: { id: circleId, type: "CIRCLE", [Op.and]: [{ id: { [Op.in]: req.organizationIds } }] }, attributes: ["id", "parent_id"], raw: true });
+      const belongsToDistrict = !districtId || (circle && String(circle.parent_id) === String(districtId));
+      where.parent_id = circle && belongsToDistrict ? circle.id : { [Op.in]: [] };
+    }
+    return this.withStudentCount(await this.withParentName(await this.paginate(req, OrgUnit, where, ["name", "code"])));
+  }
 
   async updateOrganization(req, type) {
     const unit = await OrgUnit.findOne({ where: { id: req.params.id, type, [Op.and]: [{ id: { [Op.in]: req.organizationIds } }] } });
@@ -129,16 +177,104 @@ export class ResourceService {
   updateInstitute(req) { return this.updateOrganization(req, "INSTITUTE"); }
 
   async listUsers(req) {
-    if (req.user.roles?.includes("Super Super Admin")) {
-      return this.paginate(req, User, {}, ["full_name", "email", "mobile"]);
+    const conditions = [];
+    if (!req.user.roles?.includes("Super Super Admin")) {
+      const assignments = await UserRole.findAll({
+        where: { org_unit_id: { [Op.in]: req.organizationIds } },
+        attributes: ["user_id"],
+        raw: true,
+      });
+      conditions.push({ id: { [Op.in]: assignments.map((row) => row.user_id) } });
     }
+    if (req.query.search) {
+      const term = String(req.query.search).trim();
+      const matchingIds = await this.userIdsMatchingAssignment(term);
+      conditions.push({
+        [Op.or]: [
+          { full_name: { [Op.iLike]: `%${term}%` } },
+          { email: { [Op.iLike]: `%${term}%` } },
+          { mobile: { [Op.iLike]: `%${term}%` } },
+          { id: { [Op.in]: matchingIds } },
+        ],
+      });
+    }
+    if (req.query.role_id || req.query.org_unit_id) {
+      const where = {};
+      if (req.query.role_id) where.role_id = req.query.role_id;
+      if (req.query.org_unit_id) where.org_unit_id = req.query.org_unit_id;
+      const matches = await UserRole.findAll({ where, attributes: ["user_id"], raw: true });
+      conditions.push({ id: { [Op.in]: matches.map((row) => row.user_id) } });
+    }
+    const result = await this.paginate(req, User, conditions.length ? { [Op.and]: conditions } : {});
+    result.data = await this.attachAssignments(result.data);
+    if (result.data.length) {
+      const profiles = await UserProfile.findAll({
+        where: { user_id: { [Op.in]: result.data.map((user) => user.id) } },
+        attributes: ["user_id", "employee_code", "designation", "gender", "date_of_birth"],
+        raw: true,
+      });
+      const byUser = new Map(profiles.map((profile) => [String(profile.user_id), profile]));
+      result.data = result.data.map((user) => {
+        const profile = byUser.get(String(user.id)) || {};
+        return {
+          ...user,
+          employee_code: profile.employee_code ?? null,
+          designation: profile.designation ?? null,
+          gender: profile.gender ?? null,
+          date_of_birth: profile.date_of_birth ?? null,
+        };
+      });
+    }
+    return result;
+  }
+
+  async userIdsMatchingAssignment(term) {
+    const pattern = `%${term}%`;
+    const [roles, orgUnits] = await Promise.all([
+      Role.findAll({ where: { name: { [Op.iLike]: pattern } }, attributes: ["id"], raw: true }),
+      OrgUnit.findAll({ where: { [Op.or]: [{ name: { [Op.iLike]: pattern } }, { type: { [Op.iLike]: pattern } }] }, attributes: ["id"], raw: true }),
+    ]);
     const assignments = await UserRole.findAll({
-      where: { org_unit_id: { [Op.in]: req.organizationIds } },
+      where: {
+        [Op.or]: [
+          { role_id: { [Op.in]: roles.map((role) => role.id) } },
+          { org_unit_id: { [Op.in]: orgUnits.map((unit) => unit.id) } },
+        ],
+      },
       attributes: ["user_id"],
       raw: true,
     });
-    return this.paginate(req, User, { id: { [Op.in]: assignments.map((row) => row.user_id) } }, ["full_name", "email", "mobile"]);
+    return assignments.map((row) => row.user_id);
   }
+
+  async attachAssignments(users) {
+    if (!users.length) return users;
+    const assignments = await UserRole.findAll({
+      where: { user_id: { [Op.in]: users.map((user) => user.id) } },
+      raw: true,
+    });
+    const [roles, orgUnits, profiles] = await Promise.all([
+      Role.findAll({ where: { id: { [Op.in]: [...new Set(assignments.map((row) => row.role_id))] } }, raw: true }),
+      OrgUnit.findAll({ where: { id: { [Op.in]: [...new Set(assignments.map((row) => row.org_unit_id).filter(Boolean))] } }, attributes: ["id", "name"], raw: true }),
+      UserProfile.findAll({ where: { user_id: { [Op.in]: users.map((user) => user.id) } }, attributes: ["user_id", "profile_picture"], raw: true }),
+    ]);
+    const roleNames = new Map(roles.map((role) => [String(role.id), role.name]));
+    const orgNames = new Map(orgUnits.map((unit) => [String(unit.id), unit.name]));
+    const pictures = new Map(profiles.map((profile) => [String(profile.user_id), profile.profile_picture]));
+    return users.map((user) => {
+      const own = assignments.filter((row) => String(row.user_id) === String(user.id));
+      const joinUnique = (values) => [...new Set(values.filter(Boolean))].join(", ") || null;
+      return {
+        ...user.toJSON(),
+        profile_picture: pictures.get(String(user.id)) || null,
+        role_id: own[0]?.role_id ?? null,
+        org_unit_id: own[0]?.org_unit_id ?? null,
+        role_name: joinUnique(own.map((row) => roleNames.get(String(row.role_id)))),
+        org_unit_name: joinUnique(own.map((row) => orgNames.get(String(row.org_unit_id)))),
+      };
+    });
+  }
+
 
   async requireUserScope(req, userId, write = false) {
     if (req.user?.roles?.includes("Super Super Admin")) return;
@@ -149,17 +285,12 @@ export class ResourceService {
     }
   }
 
-  async createUser(req) {
-    const body = req.body || {};
-    const { full_name, email, mobile } = body;
-    const role_id = normalizeId(body.role_id);
-    const org_unit_id = body.org_unit_id ? normalizeId(body.org_unit_id) : null;
-    let profile = body.profile;
-    if (typeof profile === "string") {
-      try { profile = JSON.parse(profile); } catch { profile = undefined; }
-    }
-    if (!full_name || !email || !mobile || !role_id) throw this.error("Required user fields are missing");
-    if (body.org_unit_id && !org_unit_id) throw this.error("Invalid organization unit ID");
+  // Validates a role and organization pair against the requester's scope and permissions.
+  async resolveAssignment(req, rawRoleId, rawOrgId) {
+    const role_id = normalizeId(rawRoleId);
+    const org_unit_id = rawOrgId ? normalizeId(rawOrgId) : null;
+
+    if (rawOrgId && !org_unit_id) throw this.error("Invalid organization unit ID");
     if (org_unit_id && !req.organizationIds.includes(org_unit_id)) throw this.error("Organization unit outside scope", 403);
     const role = await Role.findByPk(role_id);
     if (!role) throw this.error("Role not found", 400);
@@ -184,8 +315,25 @@ export class ResourceService {
       );
       if (!eligible.length) throw this.error("Cannot assign this role in the selected organization", 403);
     }
+    return { role, role_id, org_unit_id };
+  }
+
+  async createUser(req) {
+    const body = req.body || {};
+    const { full_name, email, mobile } = body;
+    const { role, role_id, org_unit_id } = await this.resolveAssignment(req, body.role_id, body.org_unit_id);
+    let profile = body.profile;
+    if (typeof profile === "string") {
+      try { profile = JSON.parse(profile); } catch { profile = undefined; }
+    }
+    const profileInput = {
+      ...(profile && typeof profile === "object" ? profile : {}),
+      ...Object.fromEntries(["gender", "date_of_birth", "address"].filter((key) => body[key] !== undefined).map((key) => [key, body[key]])),
+    };
+
     const temporaryPassword = body.password || crypto.randomBytes(9).toString("base64url").slice(0, 12);
     const profilePicture = req.file ? `/uploads/profiles/${req.file.filename}` : null;
+    let employeeCode = null;
     const user = await sequelize.transaction(async (transaction) => {
       const created = await User.create({
         full_name,
@@ -197,7 +345,17 @@ export class ResourceService {
         password_sent_at: new Date(),
       }, { transaction });
       await UserRole.create({ user_id: created.id, role_id, org_unit_id: org_unit_id || null }, { transaction });
-      await UserProfile.create({ user_id: created.id, employee_code: profile?.employee_code, designation: profile?.designation, gender: profile?.gender, date_of_birth: profile?.date_of_birth, address: profile?.address, profile_picture: profilePicture }, { transaction });
+      const createdProfile = await UserProfile.create({
+        user_id: created.id,
+        designation: role.name,
+        gender: profileInput.gender || null,
+        date_of_birth: profileInput.date_of_birth || null,
+        address: profileInput.address || null,
+        profile_picture: profilePicture,
+      }, { transaction });
+      // The employee code is derived from the profile ID, so it can only be set once the row exists.
+      employeeCode = `EMP${String(createdProfile.id).padStart(6, "0")}`;
+      await createdProfile.update({ employee_code: employeeCode }, { transaction });
       return created;
     });
     const emailResult = await sendTemporaryPasswordEmail(email.toLowerCase(), full_name, temporaryPassword).catch((error) => ({
@@ -218,6 +376,8 @@ export class ResourceService {
           mustChangePassword: true,
           passwordEmailSent: emailResult.sent,
           profilePicture,
+          employeeCode,
+          designation: role.name,
         },
       },
     };
@@ -227,46 +387,70 @@ export class ResourceService {
     await this.requireUserScope(req, req.params.id);
     const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
+    const [withAssignments] = await this.attachAssignments([user]);
     const profile = await UserProfile.findOne({ where: { user_id: user.id }, raw: true });
-    return { success: true, data: { ...user.toJSON(), profile } };
+    return { success: true, data: { ...withAssignments, profile } };
   }
 
   async updateUser(req) {
     const user = await User.findByPk(req.params.id, { attributes: { exclude: ["password_hash"] } });
     if (!user) throw this.error("User not found", 404);
+    const body = req.body || {};
     if (user.is_protected_admin &&
-      ((req.body.active !== undefined && req.body.active !== true && req.body.active !== "true") ||
-       (req.body.email !== undefined && req.body.email.toLowerCase() !== user.email))) {
+      ((body.active !== undefined && body.active !== true && body.active !== "true") ||
+       (body.email && body.email.toLowerCase() !== user.email))) {
       throw this.error("The protected administrator cannot be deactivated or reassigned", 403);
     }
     await this.requireUserScope(req, user.id, true);
+
+    // The form submits the role and organization together; they are only replaced when the pair differs from the user's current assignments.
+    let assignment = null;
+    if (body.role_id) {
+      const resolved = await this.resolveAssignment(req, body.role_id, body.org_unit_id);
+      const current = await UserRole.findAll({ where: { user_id: user.id }, raw: true });
+      const unchanged = current.some((row) => String(row.role_id) === String(resolved.role_id) &&
+        String(row.org_unit_id ?? "") === String(resolved.org_unit_id ?? ""));
+      if (!unchanged) {
+        if (user.is_protected_admin) throw this.error("The protected administrator cannot be reassigned", 403);
+        assignment = resolved;
+      }
+    }
+
     const oldValues = user.toJSON();
-    const body = req.body || {};
+    const blankToNull = (value) => (value === "" ? null : value);
     await user.update({
-      full_name: body.full_name ?? user.full_name,
+      full_name: body.full_name || user.full_name,
       email: body.email ? body.email.toLowerCase() : user.email,
-      mobile: body.mobile ?? user.mobile,
+      mobile: body.mobile === undefined ? user.mobile : blankToNull(body.mobile),
       active: body.active === undefined ? user.active : body.active === true || body.active === "true",
       updated_at: new Date(),
     });
+    if (assignment) {
+      await sequelize.transaction(async (transaction) => {
+        await UserRole.destroy({ where: { user_id: user.id }, transaction });
+        await UserRole.create({ user_id: user.id, role_id: assignment.role_id, org_unit_id: assignment.org_unit_id }, { transaction });
+      });
+    }
     let profile = body.profile;
     if (typeof profile === "string") {
       try { profile = JSON.parse(profile); } catch { profile = undefined; }
     }
+    // Changing the role also updates the designation to the new role's name.
+    const designation = assignment ? assignment.role.name : undefined;
     let profileRecord = await UserProfile.findOne({ where: { user_id: user.id } });
     if (profileRecord) {
       const oldPicture = profileRecord.profile_picture;
       const updateValues = {};
       if (body.employee_code !== undefined) updateValues.employee_code = body.employee_code;
-      if (body.designation !== undefined) updateValues.designation = body.designation;
-      if (body.gender !== undefined) updateValues.gender = body.gender;
-      if (body.date_of_birth !== undefined) updateValues.date_of_birth = body.date_of_birth;
-      if (body.address !== undefined) updateValues.address = body.address;
+      if (body.gender !== undefined) updateValues.gender = blankToNull(body.gender);
+      if (body.date_of_birth !== undefined) updateValues.date_of_birth = blankToNull(body.date_of_birth);
+      if (body.address !== undefined) updateValues.address = blankToNull(body.address);
       if (profile?.employee_code !== undefined) updateValues.employee_code = profile.employee_code;
       if (profile?.designation !== undefined) updateValues.designation = profile.designation;
-      if (profile?.gender !== undefined) updateValues.gender = profile.gender;
-      if (profile?.date_of_birth !== undefined) updateValues.date_of_birth = profile.date_of_birth;
-      if (profile?.address !== undefined) updateValues.address = profile.address;
+      if (profile?.gender !== undefined) updateValues.gender = blankToNull(profile.gender);
+      if (profile?.date_of_birth !== undefined) updateValues.date_of_birth = blankToNull(profile.date_of_birth);
+      if (profile?.address !== undefined) updateValues.address = blankToNull(profile.address);
+      if (designation !== undefined) updateValues.designation = designation;
       if (req.file) updateValues.profile_picture = `/uploads/profiles/${req.file.filename}`;
       await profileRecord.update({ ...updateValues, updated_at: new Date() });
       if (req.file && oldPicture?.startsWith("/uploads/profiles/")) {
@@ -277,7 +461,7 @@ export class ResourceService {
       await UserProfile.create({
         user_id: user.id,
         employee_code: profile?.employee_code,
-        designation: profile?.designation,
+        designation: designation ?? profile?.designation,
         gender: profile?.gender,
         date_of_birth: profile?.date_of_birth,
         address: profile?.address,
@@ -417,11 +601,18 @@ export class ResourceService {
   updateHoliday(req) { return this.crudUpdate(req, "holiday"); }
   deleteHoliday(req) { return this.crudDelete(req, "holiday"); }
 
+  // Students are listed for one institute. district_id and circle_id are optional checks: when given, the institute must sit under them.
   async listStudents(req) {
-    if (req.user.roles?.includes("Super Super Admin")) {
-      return this.paginate(req, Student, {}, ["full_name", "admission_number"]);
+    const { district_id: districtId, circle_id: circleId, institute_id: instituteId } = req.query;
+    if (!instituteId) throw this.error("Select an institute to list students", 400);
+    const institute = await OrgUnit.findOne({ where: { id: instituteId, type: "INSTITUTE", [Op.and]: [{ id: { [Op.in]: req.organizationIds } }] }, attributes: ["id", "parent_id"], raw: true });
+    let inScope = Boolean(institute);
+    if (inScope && circleId) inScope = String(institute.parent_id) === String(circleId);
+    if (inScope && districtId) {
+      const circle = await OrgUnit.findOne({ where: { id: institute.parent_id, type: "CIRCLE" }, attributes: ["parent_id"], raw: true });
+      inScope = Boolean(circle) && String(circle.parent_id) === String(districtId);
     }
-    const enrollments = await StudentEnrollment.findAll({ where: { org_unit_id: { [Op.in]: req.organizationIds } }, attributes: ["student_id"] });
+    const enrollments = inScope ? await StudentEnrollment.findAll({ where: { org_unit_id: institute.id }, attributes: ["student_id"] }) : [];
     const ids = [...new Set(enrollments.map((row) => row.student_id))];
     return this.paginate(req, Student, { id: { [Op.in]: ids } }, ["full_name", "admission_number"]);
   }
