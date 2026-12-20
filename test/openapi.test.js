@@ -34,4 +34,16 @@ test("OpenAPI documents every registered API method and path", () => {
   assert.deepEqual(document.paths["/api/v1/auth/login"].post.security, []);
   assert.deepEqual(document.paths["/api/v1/auth/refresh-token"].post.security, [{ RefreshToken: [] }, {}]);
   assert.ok(document.paths["/api/v1/users"].post.requestBody.content["multipart/form-data"]);
+  const classParameters = document.paths["/api/v1/classes"].get.parameters.map((parameter) => parameter.name);
+  assert.ok(classParameters.includes("org_unit_id"));
+  assert.ok(classParameters.includes("academic_session_id"));
+  assert.ok(document.paths["/api/v1/subjects"].get.parameters.some((parameter) => parameter.name === "org_unit_id"));
+  const sectionParameters = document.paths["/api/v1/sections"].get.parameters.map((parameter) => parameter.name);
+  assert.ok(sectionParameters.includes("org_unit_id"));
+  assert.ok(sectionParameters.includes("class_id"));
+  const assignmentParameters = document.paths["/api/v1/teacher-assignments"].get.parameters.map((parameter) => parameter.name);
+  for (const name of ["org_unit_id", "class_id", "section_id", "subject_id", "teacher_search"]) {
+    assert.ok(assignmentParameters.includes(name));
+  }
+    assert.ok(document.paths["/api/v1/academic-staff"].get.parameters.some((parameter) => parameter.name === "org_unit_id"));
 });

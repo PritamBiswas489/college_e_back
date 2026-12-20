@@ -176,12 +176,27 @@ export function createApiDocumentation() {
     body: jsonBody(object({ assignments: { type: "array", minItems: 1, items: object({ role_id: idSchema, org_unit_id: { ...idSchema, nullable: true } }, ["role_id", "org_unit_id"]) } }, ["assignments"])),
   });
 
+  add("get", "/academic-organizations", "Academic lookups", "List organizations available for academic records", { parameters: pagination });
+  add("get", "/academic-staff", "Academic lookups", "List staff assigned to organizations in academic scope", { parameters: [...pagination, query("org_unit_id", idSchema)] });
+
   for (const [resource, tag, schema] of [
     ["academic-sessions", "Academic sessions", "AcademicSession"], ["classes", "Classes", "Class"],
     ["sections", "Sections", "Section"], ["subjects", "Subjects", "Subject"],
     ["teacher-assignments", "Teacher assignments", "TeacherAssignment"], ["holidays", "Holidays", "Holiday"],
   ]) {
-    add("get", `/${resource}`, tag, `List ${resource}`, { parameters: pagination });
+    add("get", `/${resource}`, tag, `List ${resource}`, {
+      parameters: [
+        ...pagination,
+        ...(["classes", "sections", "subjects", "teacher-assignments"].includes(resource) ? [query("org_unit_id", idSchema)] : []),
+        ...(resource === "classes" ? [query("academic_session_id", idSchema)] : []),
+        ...(resource === "sections" ? [query("class_id", idSchema)] : []),
+        ...(resource === "teacher-assignments" ? [query("class_id", idSchema), query("section_id", idSchema), query("subject_id", idSchema), query("teacher_search")] : []),
+      ],
+      ...(resource === "classes" ? { description: "Class records include organization_name and academic_session_name." } : {}),
+      ...(resource === "sections" ? { description: "Section records include class_name and class_org_unit_id." } : {}),
+      ...(resource === "subjects" ? { description: "Subject records include organization_name." } : {}),
+      ...(resource === "teacher-assignments" ? { description: "Assignment records include teacher_name, academic_session_name, organization_name, class_name, section_name and subject_name." } : {}),
+    });
     add("post", `/${resource}`, tag, `Create ${tag.toLowerCase()} record`, { body: jsonBody(schema), created: true });
     add("put", `/${resource}/{id}`, tag, `Update ${tag.toLowerCase()} record`, { body: jsonBody(schema) });
     add("delete", `/${resource}/{id}`, tag, `Delete ${tag.toLowerCase()} record`);
@@ -212,6 +227,24 @@ export function createApiDocumentation() {
       "401": { description: "Authentication required" },
       "403": { description: "Insufficient permission or organization scope" },
       "409": { description: "Attendance already exists" },
+    },
+  });
+  add("get", "/attendance/sheet", "Attendance", "Roster for marking attendance", {
+    parameters: [query("academic_session_id"), query("class_id"), query("section_id"), query("attendance_date", date), query("org_unit_id"), query("student_id")],
+    description: "Lists active students in one class and section with their saved status for the date. org_unit_id may be omitted when the caller has exactly one institute in scope.",
+    responses: {
+      "200": { description: "Roster rows and the resolved context used for saving" },
+      "400": { description: "Missing class, section, session or date" },
+      "403": { description: "Organization outside scope" },
+    },
+  });
+  add("post", "/attendance/mark", "Attendance", "Save a marked roster", {
+    body: jsonBody("BulkAttendance"),
+    description: "Creates missing attendance rows and updates existing rows for the same students and date in one transaction.",
+    responses: {
+      "200": { description: "Counts of created and updated records" },
+      "400": { description: "Invalid batch or unmatched enrollment" },
+      "403": { description: "Insufficient permission or organization scope" },
     },
   });
   add("get", "/attendance", "Attendance", "List attendance", { parameters: [...pagination, query("attendance_date", date), query("status")] });
@@ -248,6 +281,15 @@ export function createApiDocumentation() {
       ...(endpoint === "export" ? { responses: { "200": { description: "CSV file", content: { "text/csv": { schema: text } } } } } : {}),
     });
   }
+
+  add("get", "/reports/student-attendance-count", "Reports", "Count student attendance", {
+    description: "Total attendance records within the caller's organization scope. Omitted filters are not applied; org_unit_id must be an authorized institute.",
+    parameters: [query("org_unit_id", idSchema), query("academic_session_id", idSchema), query("class_id", idSchema), query("section_id", idSchema), query("attendance_date", date)],
+  });
+  add("get", "/reports/teacher-attendance-count", "Reports", "Count teacher attendance", {
+    description: "Total staff check-in records within the caller's organization scope. Omitted filters are not applied; org_unit_id must be an authorized institute.",
+    parameters: [query("org_unit_id", idSchema), query("attendance_date", date)],
+  });
 
   return {
     paths,

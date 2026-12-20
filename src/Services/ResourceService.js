@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { sendTemporaryPasswordEmail } from "../services/emailService.js";
 import { normalizeId } from "../utils/ids.js";
-import { Op, col, fn } from "sequelize";
+import { Op, QueryTypes, col, fn, where as sequelizeWhere } from "sequelize";
 import {
   sequelize,
   OrgUnit,
@@ -20,6 +20,7 @@ import {
   Student,
   StudentEnrollment,
   Attendance,
+  StaffAttendance,
   Holiday,
   AuditLog,
 } from "../libs/sequelize.js";
@@ -31,7 +32,7 @@ export class ResourceService {
     return error;
   }
 
-  async paginate(req, model, where = {}, searchFields = []) {
+  async paginate(req, model, where = {}, searchFields = [], order = [["created_at", "DESC"]]) {
     const page = Math.max(1, Number(req.query.page || 1));
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
     const offset = (page - 1) * limit;
@@ -41,7 +42,7 @@ export class ResourceService {
       finalWhere = { [Op.and]: [where, { [Op.or]: searchFields.map((field) => ({ [field]: { [Op.iLike]: `%${search}%` } })) }] };
     }
     const result = await model.findAndCountAll({
-      where: finalWhere, limit, offset, order: [["created_at", "DESC"]],
+      where: finalWhere, limit, offset, order,
       ...(model === User ? { attributes: { exclude: ["password_hash"] } } : {}),
     });
     return {
@@ -119,7 +120,13 @@ export class ResourceService {
   }
 
   async hierarchyCreate(req, type, parentType) {
-    const parent = await OrgUnit.findByPk(req.body.parent_id);
+    let parentId = req.body.parent_id;
+    if (!parentId) {
+      // A user whose scope holds exactly one parent of this type (for example a Circle Admin's circle) creates under it without naming it.
+      const parents = await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: parentType }, attributes: ["id"], raw: true });
+      if (parents.length === 1) parentId = parents[0].id;
+    }
+    const parent = parentId ? await OrgUnit.findByPk(parentId) : null;
     if (!parent || parent.type !== parentType || !req.organizationIds.includes(parent.id)) {
       throw this.error(`Valid ${parentType.toLowerCase()} parent is required`);
     }
@@ -546,9 +553,25 @@ export class ResourceService {
     return this.paginate(req, model, await this.crudScope(req, name));
   }
 
+  async withOrganizationName(result) {
+    const orgIds = [...new Set(result.data.map((item) => item.org_unit_id))];
+    const organizations = orgIds.length
+      ? await OrgUnit.findAll({ where: { id: { [Op.in]: orgIds } }, attributes: ["id", "name"], raw: true })
+      : [];
+    const names = new Map(organizations.map((item) => [String(item.id), item.name]));
+    return {
+      ...result,
+      data: result.data.map((item) => ({ ...item.toJSON(), organization_name: names.get(String(item.org_unit_id)) ?? null })),
+    };
+  }
+
   async crudCreate(req, name) {
     const [model, fields, auditName] = this.crudConfig(name);
     const values = Object.fromEntries(fields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]]));
+    if (fields.includes("org_unit_id") && values.org_unit_id === undefined) {
+      const institutes = await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" }, attributes: ["id"], raw: true });
+      if (institutes.length === 1) values.org_unit_id = institutes[0].id;
+    }
     await this.validateCrudScope(req, name, values);
     const item = await model.create(values);
     await this.audit(req, `${auditName}_CREATED`, name, item.id, null, item.toJSON());
@@ -576,23 +599,109 @@ export class ResourceService {
     return { success: true, message: `${name} deleted`, data: null };
   }
 
-  listAcademicSessions(req) { return this.crudList(req, "academicSession"); }
+  async listAcademicOrganizations(req) {
+    const result = await this.paginate(req, OrgUnit, { id: { [Op.in]: req.organizationIds } }, [], [["created_at", "DESC"], ["id", "DESC"]]);
+    return { ...result, data: result.data.map(({ id, name, code, type }) => ({ id, name, code, type })) };
+  }
+  async listAcademicStaff(req) {
+    const where = { org_unit_id: { [Op.in]: req.organizationIds } };
+    if (req.query.org_unit_id) where[Op.and] = [{ org_unit_id: req.query.org_unit_id }];
+    const assignments = await UserRole.findAll({
+      where, attributes: ["user_id"], raw: true,
+    });
+    const ids = [...new Set(assignments.map((item) => item.user_id))];
+    const result = await this.paginate(req, User, { id: { [Op.in]: ids } }, [], [["created_at", "DESC"], ["id", "DESC"]]);
+    return { ...result, data: result.data.map(({ id, full_name }) => ({ id, full_name })) };
+  }
+  listAcademicSessions(req) { return this.paginate(req, AcademicSession, {}, [], [["created_at", "DESC"], ["id", "DESC"]]); }
   createAcademicSession(req) { return this.crudCreate(req, "academicSession"); }
   updateAcademicSession(req) { return this.crudUpdate(req, "academicSession"); }
   deleteAcademicSession(req) { return this.crudDelete(req, "academicSession"); }
-  listClasses(req) { return this.crudList(req, "class"); }
+  async listClasses(req) {
+    const where = await this.crudScope(req, "class");
+    if (req.query.org_unit_id) where[Op.and] = [{ org_unit_id: req.query.org_unit_id }];
+    if (req.query.academic_session_id) where.academic_session_id = req.query.academic_session_id;
+    const result = await this.withOrganizationName(await this.paginate(req, ClassModel, where, [], [["created_at", "DESC"], ["id", "DESC"]]));
+    const sessionIds = [...new Set(result.data.map((item) => item.academic_session_id))];
+    const sessions = sessionIds.length
+      ? await AcademicSession.findAll({ where: { id: { [Op.in]: sessionIds } }, attributes: ["id", "name"], raw: true })
+      : [];
+    const sessionNames = new Map(sessions.map((item) => [String(item.id), item.name]));
+    return {
+      ...result,
+      data: result.data.map((item) => ({
+        ...item,
+        academic_session_name: sessionNames.get(String(item.academic_session_id)) ?? null,
+      })),
+    };
+  }
   createClass(req) { return this.crudCreate(req, "class"); }
   updateClass(req) { return this.crudUpdate(req, "class"); }
   deleteClass(req) { return this.crudDelete(req, "class"); }
-  listSections(req) { return this.crudList(req, "section"); }
+  async listSections(req) {
+    const where = { org_unit_id: { [Op.in]: req.organizationIds } };
+    if (req.query.org_unit_id) where[Op.and] = [{ org_unit_id: req.query.org_unit_id }];
+    if (req.query.class_id) where.id = req.query.class_id;
+    const classes = await ClassModel.findAll({ where, attributes: ["id", "name", "org_unit_id"], raw: true });
+    const classDetails = new Map(classes.map((item) => [String(item.id), item]));
+    const result = await this.paginate(req, Section, { class_id: { [Op.in]: classes.map((item) => item.id) } }, [], [["created_at", "DESC"], ["id", "DESC"]]);
+    return {
+      ...result,
+      data: result.data.map((item) => {
+        const { id, class_id, ...rest } = item.toJSON();
+        const classRecord = classDetails.get(String(class_id));
+        return { id, class_id, class_name: classRecord?.name ?? null, class_org_unit_id: classRecord?.org_unit_id ?? null, ...rest };
+      }),
+    };
+  }
   createSection(req) { return this.crudCreate(req, "section"); }
   updateSection(req) { return this.crudUpdate(req, "section"); }
   deleteSection(req) { return this.crudDelete(req, "section"); }
-  listSubjects(req) { return this.crudList(req, "subject"); }
+  async listSubjects(req) {
+    const where = await this.crudScope(req, "subject");
+    if (req.query.org_unit_id) where[Op.and] = [{ org_unit_id: req.query.org_unit_id }];
+    return this.withOrganizationName(await this.paginate(req, Subject, where, [], [["created_at", "DESC"], ["id", "DESC"]]));
+  }
   createSubject(req) { return this.crudCreate(req, "subject"); }
   updateSubject(req) { return this.crudUpdate(req, "subject"); }
   deleteSubject(req) { return this.crudDelete(req, "subject"); }
-  listTeacherAssignments(req) { return this.crudList(req, "teacherAssignment"); }
+  async listTeacherAssignments(req) {
+    const where = await this.crudScope(req, "teacherAssignment");
+    if (req.query.org_unit_id) where[Op.and] = [{ org_unit_id: req.query.org_unit_id }];
+    for (const field of ["class_id", "section_id", "subject_id"]) {
+      if (req.query[field]) where[field] = req.query[field];
+    }
+    const teacherSearch = String(req.query.teacher_search || "").trim().toLowerCase();
+    if (teacherSearch) {
+      const teachers = await User.findAll({
+        where: sequelizeWhere(fn("strpos", fn("lower", col("full_name")), teacherSearch), { [Op.gt]: 0 }),
+        attributes: ["id"], raw: true,
+      });
+      where.teacher_id = { [Op.in]: teachers.map((teacher) => teacher.id) };
+    }
+    const result = await this.paginate(req, TeacherAssignment, where, [], [["created_at", "DESC"], ["id", "DESC"]]);
+    if (!result.data.length) return result;
+    const related = [
+      ["teacher_id", "teacher_name", User, "full_name"],
+      ["academic_session_id", "academic_session_name", AcademicSession, "name"],
+      ["org_unit_id", "organization_name", OrgUnit, "name"],
+      ["class_id", "class_name", ClassModel, "name"],
+      ["section_id", "section_name", Section, "name"],
+      ["subject_id", "subject_name", Subject, "name"],
+    ];
+    const names = new Map(await Promise.all(related.map(async ([idField, nameField, model, attribute]) => {
+      const ids = [...new Set(result.data.map((item) => item[idField]))];
+      const rows = await model.findAll({ where: { id: { [Op.in]: ids } }, attributes: ["id", attribute], raw: true });
+      return [idField, { nameField, values: new Map(rows.map((row) => [String(row.id), row[attribute]])) }];
+    })));
+    return {
+      ...result,
+      data: result.data.map((item) => Object.fromEntries(Object.entries(item.toJSON()).flatMap(([key, value]) => {
+        const relatedName = names.get(key);
+        return relatedName ? [[key, value], [relatedName.nameField, relatedName.values.get(String(value)) ?? null]] : [[key, value]];
+      }))),
+    };
+  }
   createTeacherAssignment(req) { return this.crudCreate(req, "teacherAssignment"); }
   updateTeacherAssignment(req) { return this.crudUpdate(req, "teacherAssignment"); }
   deleteTeacherAssignment(req) { return this.crudDelete(req, "teacherAssignment"); }
@@ -602,9 +711,22 @@ export class ResourceService {
   deleteHoliday(req) { return this.crudDelete(req, "holiday"); }
 
   // Students are listed for one institute. district_id and circle_id are optional checks: when given, the institute must sit under them.
+  // When the caller has exactly one institute in scope (Institute Admin), that institute is used if institute_id is omitted.
   async listStudents(req) {
-    const { district_id: districtId, circle_id: circleId, institute_id: instituteId } = req.query;
-    if (!instituteId) throw this.error("Select an institute to list students", 400);
+    const {
+      district_id: districtId,
+      circle_id: circleId,
+      institute_id: requestedInstituteId,
+      class_id: classId,
+      section_id: sectionId,
+      academic_session_id: academicSessionId,
+    } = req.query;
+    let instituteId = requestedInstituteId;
+    if (!instituteId) {
+      const institutes = await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" }, attributes: ["id"], raw: true });
+      if (institutes.length !== 1) throw this.error("Select an institute to list students", 400);
+      instituteId = institutes[0].id;
+    }
     const institute = await OrgUnit.findOne({ where: { id: instituteId, type: "INSTITUTE", [Op.and]: [{ id: { [Op.in]: req.organizationIds } }] }, attributes: ["id", "parent_id"], raw: true });
     let inScope = Boolean(institute);
     if (inScope && circleId) inScope = String(institute.parent_id) === String(circleId);
@@ -612,9 +734,86 @@ export class ResourceService {
       const circle = await OrgUnit.findOne({ where: { id: institute.parent_id, type: "CIRCLE" }, attributes: ["parent_id"], raw: true });
       inScope = Boolean(circle) && String(circle.parent_id) === String(districtId);
     }
-    const enrollments = inScope ? await StudentEnrollment.findAll({ where: { org_unit_id: institute.id }, attributes: ["student_id"] }) : [];
-    const ids = [...new Set(enrollments.map((row) => row.student_id))];
-    return this.paginate(req, Student, { id: { [Op.in]: ids } }, ["full_name", "admission_number"]);
+    if (!inScope) return { success: true, data: [], pagination: { page: 1, limit: 20, total: 0, pages: 0 } };
+
+    const where = ["se.org_unit_id = :instituteId", "s.active = TRUE"];
+    const replacements = { instituteId };
+    if (classId) {
+      where.push("se.class_id = :classId");
+      replacements.classId = classId;
+    }
+    if (sectionId) {
+      where.push("se.section_id = :sectionId");
+      replacements.sectionId = sectionId;
+    }
+    if (academicSessionId) {
+      where.push("se.academic_session_id = :academicSessionId");
+      replacements.academicSessionId = academicSessionId;
+    }
+    const term = String(req.query.search || "").trim().toLowerCase();
+    if (term) {
+      replacements.search = term;
+      where.push(`(
+        STRPOS(LOWER(COALESCE(s.full_name, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(s.admission_number, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(s.guardian_name, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(s.guardian_mobile, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(se.roll_number, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(c.name, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(sec.name, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(academic_session.name, '')), :search) > 0 OR
+        STRPOS(LOWER(COALESCE(org.name, '')), :search) > 0
+      )`);
+    }
+
+    const from = `
+      FROM students AS s
+      INNER JOIN student_enrollments AS se ON se.student_id = s.id
+      LEFT JOIN classes AS c ON c.id = se.class_id
+      LEFT JOIN sections AS sec ON sec.id = se.section_id
+      LEFT JOIN academic_sessions AS academic_session ON academic_session.id = se.academic_session_id
+      INNER JOIN org_units AS org ON org.id = se.org_unit_id
+    `;
+    const whereClause = `WHERE ${where.join(" AND ")}`;
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
+    const offset = (page - 1) * limit;
+    const countRows = await sequelize.query(
+      `SELECT COUNT(*) AS total ${from} ${whereClause}`,
+      { replacements, type: QueryTypes.SELECT }
+    );
+    const rows = await sequelize.query(`
+      SELECT
+        s.id,
+        s.admission_number,
+        s.full_name,
+        s.date_of_birth,
+        s.gender,
+        s.guardian_name,
+        s.guardian_mobile,
+        s.address,
+        COALESCE(c.name, '') AS class_name,
+        COALESCE(sec.name, '') AS section_name,
+        COALESCE(academic_session.name, '') AS academic_session_name,
+        COALESCE(org.name, '') AS organization_name,
+        se.roll_number,
+        s.active,
+        s.updated_at
+      ${from}
+      ${whereClause}
+      ORDER BY se.created_at ASC, se.id ASC
+      LIMIT :limit OFFSET :offset
+    `, {
+      replacements: { ...replacements, limit, offset },
+      type: QueryTypes.SELECT,
+    });
+
+    const total = Number(countRows[0]?.total || 0);
+    return {
+      success: true,
+      data: rows,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    };
   }
 
   async createStudent(req) {
@@ -633,9 +832,39 @@ export class ResourceService {
   }
 
   async getStudent(req) {
-    const enrollment = await StudentEnrollment.findOne({ where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } } });
-    if (!enrollment && !req.user.roles?.includes("Super Super Admin")) throw this.error("Student not found in scope", 404);
-    return { success: true, data: await Student.findByPk(req.params.id) };
+    const student = await Student.findByPk(req.params.id, { raw: true });
+    if (!student) throw this.error("Student not found", 404);
+
+    const isSuperAdmin = req.user.roles?.includes("Super Super Admin");
+    if (!isSuperAdmin && !req.organizationIds?.length) throw this.error("Student not found in scope", 404);
+    const replacements = { studentId: req.params.id };
+    const scope = isSuperAdmin ? "" : "AND se.org_unit_id IN (:organizationIds)";
+    if (!isSuperAdmin) replacements.organizationIds = req.organizationIds;
+    const enrollments = await sequelize.query(`
+      SELECT
+        se.id,
+        se.student_id,
+        se.academic_session_id,
+        COALESCE(academic_session.name, '') AS academic_session_name,
+        se.org_unit_id,
+        COALESCE(org.name, '') AS organization_name,
+        se.class_id,
+        COALESCE(c.name, '') AS class_name,
+        se.section_id,
+        COALESCE(sec.name, '') AS section_name,
+        se.roll_number,
+        se.status,
+        se.created_at
+      FROM student_enrollments AS se
+      LEFT JOIN academic_sessions AS academic_session ON academic_session.id = se.academic_session_id
+      LEFT JOIN org_units AS org ON org.id = se.org_unit_id
+      LEFT JOIN classes AS c ON c.id = se.class_id
+      LEFT JOIN sections AS sec ON sec.id = se.section_id
+      WHERE se.student_id = :studentId ${scope}
+      ORDER BY se.created_at DESC, se.id DESC
+    `, { replacements, type: QueryTypes.SELECT });
+    if (!enrollments.length && !isSuperAdmin) throw this.error("Student not found in scope", 404);
+    return { success: true, data: { ...student, enrollments } };
   }
 
   async updateStudent(req) {
@@ -661,7 +890,11 @@ export class ResourceService {
   }
 
   async enrollStudent(req) {
-    const { academic_session_id, org_unit_id, class_id, section_id, roll_number, status } = req.body;
+    let { academic_session_id, org_unit_id, class_id, section_id, roll_number, status } = req.body;
+    if (org_unit_id === undefined) {
+      const institutes = await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" }, attributes: ["id"], raw: true });
+      if (institutes.length === 1) org_unit_id = institutes[0].id;
+    }
     if (!req.organizationIds.includes(org_unit_id)) throw this.error("Organization unit outside scope", 403);
     if (!req.user.roles?.includes("Super Super Admin")) {
       const [scoped, anyEnrollment, createdByUser] = await Promise.all([
@@ -692,8 +925,27 @@ export class ResourceService {
   async listEnrollments(req) {
     return {
       success: true,
-      data: await StudentEnrollment.findAll({
-        where: { student_id: req.params.id, org_unit_id: { [Op.in]: req.organizationIds } },
+      data: await sequelize.query(`
+        SELECT
+          se.id,
+          academic_session.name AS academic_session_name,
+          org.name AS organization_name,
+          c.name AS class_name,
+          sec.name AS section_name,
+          se.roll_number,
+          se.status,
+          se.created_at
+        FROM student_enrollments AS se
+        LEFT JOIN academic_sessions AS academic_session ON academic_session.id = se.academic_session_id
+        LEFT JOIN org_units AS org ON org.id = se.org_unit_id
+        LEFT JOIN classes AS c ON c.id = se.class_id
+        LEFT JOIN sections AS sec ON sec.id = se.section_id
+        WHERE se.student_id = :studentId
+          AND se.org_unit_id IN (:organizationIds)
+        ORDER BY se.created_at DESC, se.id DESC
+      `, {
+        replacements: { studentId: req.params.id, organizationIds: req.organizationIds },
+        type: QueryTypes.SELECT,
       }),
     };
   }
@@ -712,12 +964,62 @@ export class ResourceService {
     return { statusCode: 201, body: { success: true, data: record } };
   }
 
+  // One attendance list for staff: filters by student, class, section, session and date, and returns names instead of IDs.
   async listAttendance(req) {
-    const where = { org_unit_id: { [Op.in]: req.organizationIds } };
-    if (req.query.attendance_date) where.attendance_date = req.query.attendance_date;
-    if (req.query.status) where.status = req.query.status;
-    return this.paginate(req, Attendance, where);
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
+    const where = ["a.org_unit_id IN (:organizationIds)"];
+    const replacements = { organizationIds: req.organizationIds, limit, offset: (page - 1) * limit };
+    const filters = { student_id: "a.student_id", class_id: "a.class_id", section_id: "a.section_id", academic_session_id: "a.academic_session_id", attendance_date: "a.attendance_date", status: "a.status" };
+    for (const [key, column] of Object.entries(filters)) {
+      if (req.query[key]) {
+        where.push(`${column} = :${key}`);
+        replacements[key] = req.query[key];
+      }
+    }
+    const [rows, [{ total }], statusCounts] = await Promise.all([
+      sequelize.query(`
+        SELECT
+          a.id,
+          a.attendance_date,
+          a.status,
+          a.remarks,
+          s.full_name AS student_name,
+          marker.full_name AS marked_by_name,
+          s.admission_number,
+          c.name AS class_name,
+          sec.name AS section_name,
+          academic_session.name AS academic_session_name,
+          org.name AS organization_name
+        FROM attendance AS a
+        LEFT JOIN students AS s ON s.id = a.student_id
+        LEFT JOIN users AS marker ON marker.id = a.marked_by
+        LEFT JOIN classes AS c ON c.id = a.class_id
+        LEFT JOIN sections AS sec ON sec.id = a.section_id
+        LEFT JOIN academic_sessions AS academic_session ON academic_session.id = a.academic_session_id
+        LEFT JOIN org_units AS org ON org.id = a.org_unit_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY a.attendance_date DESC, a.id DESC
+        LIMIT :limit OFFSET :offset
+      `, { replacements, type: QueryTypes.SELECT }),
+      sequelize.query(`SELECT COUNT(*)::int AS total FROM attendance AS a WHERE ${where.join(" AND ")}`, { replacements, type: QueryTypes.SELECT }),
+      sequelize.query(`SELECT a.status, COUNT(*)::int AS count FROM attendance AS a WHERE ${where.join(" AND ")} GROUP BY a.status`, { replacements, type: QueryTypes.SELECT }),
+    ]);
+    // Status totals cover every row matching the filters, not only the current page.
+    const summary = { present: 0, absent: 0, late: 0, leave: 0, total: 0 };
+    for (const { status, count } of statusCounts) {
+      const key = String(status).toLowerCase();
+      if (key in summary) summary[key] = count;
+      summary.total += count;
+    }
+    return {
+      success: true,
+      data: rows,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      summary,
+    };
   }
+
 
   async attendanceSummary(req) {
     const rows = await Attendance.findAll({
@@ -775,6 +1077,40 @@ export class ResourceService {
     if (req.query.teacher_id) where.marked_by = req.query.teacher_id;
     return { success: true, data: await Attendance.findAll({ where }) };
   }
+  // Optional institute filter must be inside the caller's scope; otherwise every in-scope institute is counted.
+  statisticsOrganizationWhere(req) {
+    const orgUnitId = req.query.org_unit_id ? String(req.query.org_unit_id) : "";
+    if (orgUnitId && !req.organizationIds.includes(orgUnitId)) throw this.error("Organization unit outside scope", 403);
+    return { org_unit_id: orgUnitId || { [Op.in]: req.organizationIds } };
+  }
+
+  async studentAttendanceCount(req) {
+    const where = this.statisticsOrganizationWhere(req);
+    for (const key of ["academic_session_id", "class_id", "section_id", "attendance_date"]) {
+      if (req.query[key]) where[key] = req.query[key];
+    }
+    // One grouped query gives the per-status breakdown; total is the sum of those counts.
+    const rows = await Attendance.findAll({
+      where,
+      attributes: ["status", [sequelize.fn("COUNT", sequelize.col("id")), "count"]],
+      group: ["status"],
+      raw: true,
+    });
+    const summary = { present: 0, absent: 0, late: 0, leave: 0, total: 0 };
+    for (const { status, count } of rows) {
+      const key = String(status || "").toLowerCase();
+      if (key in summary) summary[key] = Number(count);
+      summary.total += Number(count);
+    }
+    return { success: true, data: { total: summary.total, summary } };
+  }
+
+  async teacherAttendanceCount(req) {
+    const where = this.statisticsOrganizationWhere(req);
+    if (req.query.attendance_date) where.attendance_date = req.query.attendance_date;
+    return { success: true, data: { total: await StaffAttendance.count({ where }) } };
+  }
+
   async instituteSummary(req) { return { success: true, data: await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "INSTITUTE" }, raw: true }) }; }
   async districtSummary(req) { return { success: true, data: await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "DISTRICT" }, raw: true }) }; }
   async circleSummary(req) { return { success: true, data: await OrgUnit.findAll({ where: { id: { [Op.in]: req.organizationIds }, type: "CIRCLE" }, raw: true }) }; }

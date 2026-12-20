@@ -62,7 +62,7 @@ WITH mappings(role_name, permission_code) AS (
     ('District Admin','circles.create'),('District Admin','circles.view'),('District Admin','circles.update'),('District Admin','districts.view'),
     ('District Admin','institutes.view'),('District Admin','users.view'),('District Admin','users.create'),('District Admin','users.update'),
     ('District Admin','students.view'),('District Admin','attendance.view'),('District Admin','reports.view'),
-    ('District Admin','academic.view'),('District Admin','academic.update'),('District Admin','holidays.create'),('District Admin','holidays.view'),('District Admin','holidays.update'),('District Admin','holidays.delete'),
+    ('District Admin','academic.view'),('District Admin','holidays.create'),('District Admin','holidays.view'),('District Admin','holidays.update'),('District Admin','holidays.delete'),
     ('Circle Admin','institutes.create'),('Circle Admin','institutes.view'),('Circle Admin','institutes.update'),
     ('Circle Admin','users.create'),('Circle Admin','users.view'),('Circle Admin','users.update'),('Circle Admin','students.view'),
     ('Circle Admin','attendance.view'),('Circle Admin','reports.view'),
@@ -73,8 +73,8 @@ WITH mappings(role_name, permission_code) AS (
     ('Institute Admin','students.create'),('Institute Admin','students.view'),('Institute Admin','students.update'),
     ('Institute Admin','attendance.create'),('Institute Admin','attendance.view'),('Institute Admin','attendance.update'),('Institute Admin','reports.view'),
     ('Institute Admin','academic.create'),('Institute Admin','academic.view'),('Institute Admin','academic.update'),('Institute Admin','holidays.create'),('Institute Admin','holidays.view'),('Institute Admin','holidays.update'),('Institute Admin','holidays.delete'),
-    ('Teacher','students.view'),('Teacher','attendance.create'),('Teacher','attendance.view'),('Teacher','attendance.update'),('Teacher','reports.view'),
-    ('Teaching Staff','students.view'),('Teaching Staff','attendance.create'),('Teaching Staff','attendance.view'),('Teaching Staff','attendance.update'),('Teaching Staff','reports.view')
+    ('Teacher','students.view'),('Teacher','academic.view'),('Teacher','attendance.create'),('Teacher','attendance.view'),('Teacher','attendance.update'),('Teacher','reports.view'),
+    ('Teaching Staff','students.view'),('Teaching Staff','academic.view'),('Teaching Staff','attendance.create'),('Teaching Staff','attendance.view'),('Teaching Staff','attendance.update'),('Teaching Staff','reports.view')
 )
 INSERT INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id

@@ -18,6 +18,8 @@ export function createAttendanceRoutes() {
   router.post("/staff-attendance", staffController.create);
   router.post("/attendance", authorizePermission("attendance.create"), controller.createAttendance);
   router.post("/attendance/bulk", authorizePermission("attendance.create"), controller.createBulkAttendance);
+  router.get("/attendance/sheet", authorizePermission("attendance.view"), controller.getAttendanceSheet);
+  router.post("/attendance/mark", authorizePermission("attendance.create"), controller.markAttendance);
   router.get("/attendance", authorizePermission("attendance.view"), controller.listAttendance);
   router.get("/attendance/summary", authorizePermission("attendance.view"), controller.attendanceSummary);
   router.get("/attendance/student/:id", authorizePermission("attendance.view"), controller.attendanceByStudent);

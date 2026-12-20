@@ -13,6 +13,8 @@ export function createReportRoutes() {
   router.get("/reports/attendance", authorizePermission("reports.view"), controller.attendanceReport);
   router.get("/reports/student-attendance", authorizePermission("reports.view"), controller.studentAttendanceReport);
   router.get("/reports/teacher-attendance", authorizePermission("reports.view"), controller.teacherAttendanceReport);
+  router.get("/reports/student-attendance-count", authorizePermission("reports.view"), controller.studentAttendanceCount);
+  router.get("/reports/teacher-attendance-count", authorizePermission("reports.view"), controller.teacherAttendanceCount);
   router.get("/reports/institute-summary", authorizePermission("reports.view"), controller.instituteSummary);
   router.get("/reports/district-summary", authorizePermission("reports.view"), controller.districtSummary);
   router.get("/reports/circle-summary", authorizePermission("reports.view"), controller.circleSummary);

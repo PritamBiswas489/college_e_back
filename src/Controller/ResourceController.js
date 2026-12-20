@@ -5,13 +5,13 @@ export class ResourceController {
     const methods = [
       "createDistrict","listDistricts","getDistrict","updateDistrict","createCircle","listCircles","updateCircle",
       "createInstitute","listInstitutes","updateInstitute","listUsers","createUser","getUser","updateUser","updateUserStatus","deleteUser",
-      "listAcademicSessions","createAcademicSession","updateAcademicSession","deleteAcademicSession",
+      "listAcademicOrganizations","listAcademicStaff","listAcademicSessions","createAcademicSession","updateAcademicSession","deleteAcademicSession",
       "listClasses","createClass","updateClass","deleteClass","listSections","createSection","updateSection","deleteSection",
       "listSubjects","createSubject","updateSubject","deleteSubject","listTeacherAssignments","createTeacherAssignment","updateTeacherAssignment","deleteTeacherAssignment",
       "listStudents","createStudent","getStudent","updateStudent","updateStudentStatus","enrollStudent","listEnrollments",
       "createAttendance","listAttendance","attendanceSummary","attendanceByStudent","attendanceByClass","attendanceByDate","getAttendance","updateAttendance",
       "listHolidays","createHoliday","updateHoliday","deleteHoliday","dashboardReport","attendanceReport","studentAttendanceReport",
-      "teacherAttendanceReport","instituteSummary","districtSummary","circleSummary","exportReport"
+      "teacherAttendanceReport","studentAttendanceCount","teacherAttendanceCount","instituteSummary","districtSummary","circleSummary","exportReport"
     ];
     for (const method of methods) {
       this[method] = async (req, res, next) => {

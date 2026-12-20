@@ -55,6 +55,11 @@ The protected account cannot be deleted or deactivated, and its role cannot be a
 to another user. Super Super Admin bypasses role and permission checks and has access
 to all organization scopes.
 
+The academic permission migration removes create and update grants from District Admin
+and Circle Admin roles while leaving their other permissions unchanged. Users with another
+role may still receive those permissions through that role. The removed grants cannot be
+restored automatically by migration rollback; an administrator can reassign them.
+
 ### BIGINT ID conversion
 
 The BIGINT migration **deletes all application data and invalidates existing sessions**.

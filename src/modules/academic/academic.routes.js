@@ -11,6 +11,8 @@ export function createAcademicRoutes() {
   router.param("id", validateIdParam);
   const controller = new AcademicController(new AcademicService());
   router.use(authenticate, organizationScope);
+  router.get("/academic-organizations", authorizePermission("academic.view"), controller.listAcademicOrganizations);
+  router.get("/academic-staff", authorizePermission("academic.view"), controller.listAcademicStaff);
   router.get("/academic-sessions", authorizePermission("academic.view"), controller.listAcademicSessions);
   router.post("/academic-sessions", authorizePermission("academic.create"), controller.createAcademicSession);
   router.put("/academic-sessions/:id", authorizePermission("academic.update"), controller.updateAcademicSession);
